@@ -1,118 +1,172 @@
 #include "MLP.h"
-#include <fstream>
+#include <algorithm>
+#include <cmath>
 #include <iostream>
-#include <ostream>
+#include <random>
+#include <numeric>
+#include <opencv2/opencv.hpp>
 
+static float relu(float x) {
+    return x > 0.0f ? x : 0.0f;
+}
 
-MLP::MLP(const std::vector<int> &topology, const double lr) : learningRate(lr) {
-    for (size_t i = 1; i < topology.size(); ++i) {
-        layers.push_back(Layer(topology[i], topology[i - 1]));
+static float reluDeriv(float y) {
+    return y > 0.0f ? 1.0f : 0.0f;
+}
+
+static std::vector<float> softmax(const std::vector<float>& z) {
+    std::vector<float> out(z.size());
+
+    float maxVal = *std::max_element(z.begin(), z.end());
+    float sum = 0.0f;
+
+    for (float v : z)
+        sum += std::exp(v - maxVal);
+
+    for (size_t i = 0; i < z.size(); i++)
+        out[i] = std::exp(z[i] - maxVal) / sum;
+
+    return out;
+}
+MLP::MLP(const std::vector<int>& topology, float learningRate)
+    : lr(learningRate)
+{
+    for (size_t i = 1; i < topology.size(); i++) {
+        layers.emplace_back(topology[i - 1], topology[i]);
     }
 }
 
-std::vector<float> MLP::feedForward(const std::vector<float> &input) {
-    std::vector<float> currentInput = input;
-    for (auto& layer : layers) {
-        layer.forward(currentInput);
-        currentInput = layer.output;
+
+void MLP::save(const std::string& filename) const {
+    cv::FileStorage fs(filename, cv::FileStorage::WRITE);
+    if (!fs.isOpened()) {
+        std::cerr << "Failed to open " << filename << " for writing.\n";
+        return;
     }
-    return currentInput;
+
+    fs << "learningRate" << lr;
+    fs << "numLayers" << static_cast<int>(layers.size());
+
+    // Save each layer sequentially
+    for (size_t i = 0; i < layers.size(); i++) {
+        layers[i].save(fs, static_cast<int>(i));
+    }
+
+    fs.release();
+    std::cout << "Network successfully saved to " << filename << "\n";
 }
 
-void MLP::backpropagate(const std::vector<float>& target) {
-    Layer& outputLayer = layers.back();
-    for (unsigned int i = 0; i < outputLayer.output.size(); ++i) {
-        const float error = target[i] - outputLayer.output[i];
-        outputLayer.deltas[i] = error * Layer::sigmoidDerivative(outputLayer.output[i]);
+void MLP::load(const std::string& filename) {
+    cv::FileStorage fs(filename, cv::FileStorage::READ);
+    if (!fs.isOpened()) {
+        std::cerr << "Failed to open " << filename << " for reading.\n";
+        return;
     }
 
-    for (int i = layers.size() - 2; i >= 0; --i) {
-        Layer& current = layers[i];
+    fs["learningRate"] >> lr;
+    int numLayers;
+    fs["numLayers"] >> numLayers;
+
+    layers.clear();
+
+    for (int i = 0; i < numLayers; i++) {
+        cv::FileNode layerNode = fs["Layer_" + std::to_string(i)];
+
+        // Trick to call a constructor placeholder, then populate it via load
+        Layer dummyLayer(1, 1);
+        dummyLayer.load(layerNode);
+
+        layers.push_back(dummyLayer);
+    }
+
+    fs.release();
+    std::cout << "Network successfully loaded from " << filename << "\n";
+}
+std::vector<float> MLP::forward(const std::vector<float>& input) {
+    std::vector<float> current = input;
+
+    for (size_t i = 0; i < layers.size(); i++) {
+        layers[i].forward(current);
+
+        if (i < layers.size() - 1) {
+            for (int j = 0; j < layers[i].z.size(); j++) {
+                layers[i].output[j] = relu(layers[i].z[j]);
+            }
+        }
+
+        current = layers[i].output;
+    }
+
+    // Now apply softmax purely to the un-activated z of the output layer
+    Layer& out = layers.back();
+    out.output = softmax(out.z);
+
+    return out.output;
+}
+void MLP::backward(const std::vector<float>& target) {
+    Layer& out = layers.back();
+
+    for (size_t i = 0; i < out.output.size(); i++) {
+        out.deltas[i] = out.output[i] - target[i];
+    }
+
+    for (int i = static_cast<int>(layers.size()) - 2; i >= 0; i--) {
+        Layer& cur = layers[i];
         Layer& next = layers[i + 1];
 
-        for (int j = 0; j < current.output.size(); ++j) {
-            float error = 0.0;
-            for (int k = 0; k < next.output.size(); ++k) {
-                error += next.deltas[k] * next.weights[k][j];
+        for (size_t j = 0; j < cur.output.size(); j++) {
+
+            float err = 0.0f;
+
+            for (size_t k = 0; k < next.output.size(); k++) {
+                err += next.deltas[k] * next.weights[k][j];
             }
-            current.deltas[j] = error * Layer::sigmoidDerivative(current.output[j]);
+
+            cur.deltas[j] = err * reluDeriv(cur.output[j]);
         }
     }
+
     for (auto& layer : layers) {
-        for (int i = 0; i < layer.weights.size(); ++i) {
-                for (int j = 0; j < layer.weights[i].size(); ++j) {
-                    layer.weights[i][j] += learningRate * layer.deltas[i] * layer.lastInput[j];
-                }
-            layer.biases[i] += learningRate * layer.deltas[i];
+        for (size_t i = 0; i < layer.weights.size(); i++) {
+            for (size_t j = 0; j < layer.weights[i].size(); j++) {
+                // Changed to -=
+                layer.weights[i][j] -= lr * layer.deltas[i] * layer.lastInput[j];
+            }
+            // Changed to -=
+            layer.biases[i] -= lr * layer.deltas[i];
         }
     }
 }
+void MLP::train(const std::vector<std::vector<float>>& X,
+                const std::vector<std::vector<float>>& Y,
+                int epochs)
+{
+    std::vector<int> idx(X.size());
+    std::iota(idx.begin(), idx.end(), 0);
 
-void MLP::train(const std::vector<std::vector<float>>& inputs,
-                      const std::vector<std::vector<float>>& targets,
-                      const int epochs) {
-    for (int e = 0; e < epochs; ++e) {
-        float totalError = 0.0;
+    std::random_device rd;
+    std::mt19937 gen(rd());
 
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            std::vector<float> prediction = feedForward(inputs[i]);
+    for (int e = 0; e < epochs; e++) {
 
-            for (size_t j = 0; j < targets[i].size(); ++j) {
-                totalError += std::pow(targets[i][j] - prediction[j], 2);
-            }
+        std::shuffle(idx.begin(), idx.end(), gen);
 
-            backpropagate(targets[i]);
-        }
-        if (e % 100 == 0) {
-            std::cout << "Epoch: " << e << "/ mean erros" << totalError / inputs.size() << std::endl;
-        }
-    }
-}
+        float loss = 0.0f;
 
-void MLP::saveWeights(std::string filename) {
-    std::ofstream file(filename);
-    if (!file.is_open()) {
-        std::cout << "Can't open file" << std::endl;
-        return;
-    }
+        for (int i : idx) {
+            auto out = forward(X[i]);
+            backward(Y[i]);
 
-    for (auto &layer : layers) {
-        for (const auto &neuronWeights : layer.weights) {
-            for (float w : neuronWeights) {
-                file << w << " ";
-            }
-            file << "\n";
-        }
-        for (float b : layer.biases) {
-            file << b << " ";
-        }
-        file << "\n";
-    }
-
-    file.close();
-    std::cout << "Saved weights to " << filename << std::endl;
-};
-
-void MLP::loadWeights(std::string filename) {
-    std::ifstream file(filename);
-    if (!file.is_open()) {
-        std::cerr << "Blad: Nie mozna otworzyc pliku " << filename << " do odczytu!" << std::endl;
-        return;
-    }
-
-    for (auto &layer : layers) {
-
-        for (auto &neuronWeights : layer.weights) {
-            for (float &w : neuronWeights) {
-                if (!(file >> w)) break;
+            for (size_t j = 0; j < out.size(); j++) {
+                if (Y[i][j] == 1.0f)
+                    loss += -std::log(out[j] + 1e-8f);
             }
         }
 
-        for (float &b : layer.biases) {
-            if (!(file >> b)) break;
+        if (e % 10 == 0) {
+            std::cout << "Epoch " << e
+                      << " loss: " << loss / X.size()
+                      << "\n";
         }
     }
-
-    file.close();
-    std::cout << "--- Wagi wczytane pomyslnie z pliku: " << filename << " ---" << std::endl;
 }

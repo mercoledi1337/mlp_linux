@@ -1,117 +1,156 @@
 #include <filesystem>
+#include <iostream>
+#include <string>
+#include <opencv2/opencv.hpp>
 
 #include "MLP.h"
-#include <iostream>
-#include <numeric>
-#include <random>
-#include <opencv2/opencv.hpp>
-#include <opencv2/dnn.hpp>
 
 struct TrainingData {
     std::vector<std::vector<float>> inputs;
     std::vector<std::vector<float>> targets;
 };
 
-void shuffleData(std::vector<std::vector<float>>& inputs, std::vector<std::vector<float>>& targets) {
-
-    std::vector<size_t> indicas(inputs.size());
-    std::iota(indicas.begin(), indicas.end(), 0);
-
-    std::random_device rd;
-    std::mt19937 g(rd());
-
-    std::shuffle(indicas.begin(), indicas.end(), g);
-
-    std::vector<std::vector<float>> shuffledInputs;
-    std::vector<std::vector<float>> shuffledTargets;
-    shuffledInputs.reserve(indicas.size());
-    shuffledTargets.reserve(targets.size());
-
-    for (size_t i : indicas) {
-        shuffledInputs.push_back(inputs[i]);
-        shuffledTargets.push_back(targets[i]);
-    }
-
-    inputs = std::move(shuffledInputs);
-    targets = std::move(shuffledTargets);
-}
-
-TrainingData loadPhotos(std::string folderPath, int numClasses) {
+TrainingData loadPhotos(const std::string& folderPath, int numClasses) {
     TrainingData td;
 
-    for (int i = 0 ; i < numClasses ; ++i) {
+    for (int i = 0; i < numClasses; ++i) {
         std::string classPath = folderPath + "/" + std::to_string(i);
-        std::cout << "Reading from directory: " << classPath << std::endl;
+        std::cout << "Reading: " << classPath << std::endl;
+
+        if (!std::filesystem::exists(classPath)) {
+            std::cerr << "Warning: Class path " << classPath << " does not exist.\n";
+            continue;
+        }
 
         for (const auto& entry : std::filesystem::directory_iterator(classPath)) {
-            if (entry.path().extension() == ".jpg" || entry.path().extension() == ".png") {
 
-                cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_GRAYSCALE);
-                if (img.empty()) continue;
+            if (entry.path().extension() != ".jpg" &&
+                entry.path().extension() != ".png")
+                continue;
 
-                cv::Mat resized;
-                cv::resize(img, resized, cv::Size(64, 64));
-                std::vector<float> inputVec;
-                inputVec.reserve(4096);
-                for (int r = 0; r < 64; ++r) {
-                    for (int c = 0; c < 64; ++c) {
-                        inputVec.push_back(resized.at<uchar>(r, c) / 255.0);
-                    }
-                }
+            cv::Mat img = cv::imread(entry.path().string(), cv::IMREAD_GRAYSCALE);
+            if (img.empty()) continue;
 
-                std::vector<float> target(numClasses, 0.0);
-                target[i] = 1.0;
+            cv::resize(img, img, cv::Size(64, 64));
 
-                td.inputs.push_back(inputVec);
-                td.targets.push_back(target);
-            }
+            std::vector<float> input;
+            input.reserve(4096);
+
+            for (int r = 0; r < 64; r++)
+                for (int c = 0; c < 64; c++)
+                    input.push_back(img.at<uchar>(r, c) / 255.0f);
+
+            std::vector target(numClasses, 0.0f);
+            target[i] = 1.0f;
+
+            td.inputs.push_back(input);
+            td.targets.push_back(target);
         }
     }
+
     return td;
 }
 
-int main() {
+int main(const int argc, char* argv[]) {
+    std::cout << "=========================================\n";
+    std::cout << "    MLP Neural Network Tool Console     \n";
+    std::cout << "=========================================\n";
+    std::cout << "1. Learn\n";
+    std::cout << "2. Recognition\n";
 
-    // std::string path = "../../data";
-    //
-    // TrainingData data = loadPhotos("../../data", 3);
+    std::string choice;
+    std::getline(std::cin, choice);
+    std::cout << "-----------------------------------------\n";
 
-    // if(data.inputs.empty()) {
-    //     std::cout << "Photos not found!" << std::endl;
-    //     return 1;
-    // }
+    if (choice == "1") {
+        std::cout << "[INFO] Selected: Learning Mode\n";
 
-    // shuffleData(data.inputs, data.targets);
+        std::string trainingPath = "../../data";
+        if (argc > 1) {
+            trainingPath = argv[1];
+        }
 
-    const std::vector topology = {4096, 64, 3};
-    MLP net(topology, 0.05);
+        std::cout << "Loading training dataset from: " << trainingPath << "\n";
+        auto data = loadPhotos(trainingPath, 3);
 
+        if (data.inputs.empty()) {
+            std::cerr << "Error: No training data found at " << trainingPath << "\n";
+            return 1;
+        }
 
-    // std::cout << "Rozpoczynam trening..." << std::endl;
-    // net.train(data.inputs, data.targets, 500);
-    net.loadWeights("my_plants_v1.txt");
-    cv::Mat testImg = cv::imread("../shefflera2.jpg", cv::IMREAD_GRAYSCALE);
+        MLP net({4096, 128, 64, 3}, 0.001f);
 
-    if (!testImg.empty()) {
-        cv::Mat res;
-        cv::resize(testImg, res, cv::Size(64,64));
+        std::cout << "Training model for 1000 epochs...\n";
+        net.train(data.inputs, data.targets, 500);
 
-        std::vector<float> input;
-        input.reserve(4096);
-        for (int r = 0; r < 64; ++r)
-            for (int c = 0; c < 64; ++c)
-                input.push_back(res.at<uchar>(r,c) / 255.0);
+        net.save("trained_mlp.xml");
+        std::cout << "[SUCCESS] Model weights saved to 'trained_mlp.xml'\n";
 
-        net.feedForward(input);
-        std::vector<float> out = net.getResults();
+    } else if (choice == "2") {
+        std::cout << "[INFO] Selected: Recognition Mode\n";
 
-        std::cout << "\n--- TEST RECOGNITION ---" << std::endl;
-        std::cout << "Gatunek 0 (Shifflera): " << out[0] * 100 << "%" << std::endl;
-        std::cout << "Gatunek 1 (Pieniazek): " << out[1] * 100 << "%" << std::endl;
-        std::cout << "Gatunek 2 (Hoya): " << out[2] * 100 << "%" << std::endl;
+        if (!std::filesystem::exists("trained_mlp.xml")) {
+            std::cerr << "Error: Missing 'trained_mlp.xml'. Run Learning mode (1) first!\n";
+            return 1;
+        }
 
+        MLP net({1, 1}, 0.0f);
+        net.load("trained_mlp.xml");
+
+        std::filesystem::path targetFolder = "test_images";
+        if (argc > 1) {
+            targetFolder = argv[1];
+        }
+
+        if (!std::filesystem::exists(targetFolder) || !std::filesystem::is_directory(targetFolder)) {
+            std::cerr << "Error: Target folder '" << targetFolder << "' missing.\n";
+            return 1;
+        }
+
+        std::cout << "Scanning directory: " << targetFolder.string() << "\n";
+
+        int imageCount = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(targetFolder)) {
+            std::string ext = entry.path().extension().string();
+
+            if (ext != ".jpg" && ext != ".jpeg" && ext != ".png") {
+                continue;
+            }
+
+            imageCount++;
+            std::cout << "\nEvaluating image: " << entry.path().filename().string() << "\n";
+
+            cv::Mat test = cv::imread(entry.path().string(), cv::IMREAD_GRAYSCALE);
+            if (test.empty()) {
+                std::cout << "Failed to read image file. Skipping...\n";
+                continue;
+            }
+
+            cv::resize(test, test, cv::Size(64, 64));
+
+            std::vector<float> input;
+            input.reserve(4096);
+
+            for (int r = 0; r < 64; r++) {
+                for (int c = 0; c < 64; c++) {
+                    input.push_back(test.at<uchar>(r, c) / 255.0f);
+                }
+            }
+
+            auto out = net.forward(input);
+
+            std::cout << " -> Class 0 (Pilea): " << out[0] * 100.0f << "%\n";
+            std::cout << " -> Class 1 (Hoya): " << out[1] * 100.0f << "%\n";
+            std::cout << " -> Class 2 (Scheflera): " << out[2] * 100.0f << "%\n";
+        }
+
+        if (imageCount == 0) {
+            std::cout << "No valid images found inside '" << targetFolder.string() << "'\n";
+        }
+
+    } else {
+        std::cout << "[ERROR] Invalid choice. Exiting program.\n";
+        return 1;
     }
-
-    // net.saveWeights("my_plants_v1.txt");
     return 0;
 }

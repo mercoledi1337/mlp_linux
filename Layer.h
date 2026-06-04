@@ -1,25 +1,22 @@
-#ifndef MLP_LAYER_H
-#define MLP_LAYER_H
+#ifndef LAYER_H
+#define LAYER_H
+#include <opencv2/opencv.hpp>
 #include <vector>
-#include <cmath>
 
 class Layer {
 public:
     std::vector<std::vector<float>> weights;
     std::vector<float> biases;
+
+    std::vector<float> z;
     std::vector<float> output;
     std::vector<float> lastInput;
     std::vector<float> deltas;
 
-    Layer(int numNeurons, int numInputsPerNeuron);
+    Layer(int inputs, int neurons);
 
-    static float sigmoid(const float x) {
-        return 1.0 / (1.0 + exp(-x));
-    };
-
-    static float sigmoidDerivative(const float x) {
-        return x * (1.0 - x);
-    }
-    void forward(const std::vector<float>& inputs);
+    void forward(const std::vector<float>& input);
+    void save(cv::FileStorage& fs, int layerIdx) const;
+    void load(const cv::FileNode& node);
 };
-#endif //MLP_LAYER_H
+#endif
